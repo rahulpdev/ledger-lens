@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
@@ -26,18 +26,72 @@ test("health answers ok", async () => {
 });
 
 test("events are counted by type, with zeros for types not seen", async () => {
-  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ opened: 0 });
-  recordEvent(db, "opened");
-  recordEvent(db, "opened");
-  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ opened: 2 });
+  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ import_completed: 0 });
+  recordEvent(db, "import_completed");
+  recordEvent(db, "import_completed");
+  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ import_completed: 2 });
 });
 
 test("stats prints the same format with no database at all", () => {
   const empty = mkdtempSync(join(tmpdir(), "stats-test-"));
   try {
     const p = Bun.spawnSync(["bun", "scripts/stats.ts"], { env: { ...process.env, DATA_DIR: empty }, stdout: "pipe" });
-    expect(p.stdout.toString().trim()).toBe("opened 0");
+    expect(p.stdout.toString().trim()).toBe("import_completed 0");
   } finally {
     rmSync(empty, { recursive: true, force: true });
   }
+});
+
+function upload(name: string) {
+  const form = new FormData();
+  form.append("file", new File([readFileSync(join("fixtures", name), "utf8")], name, { type: "text/csv" }));
+  return createApp(db).request("/api/imports", { method: "POST", body: form });
+}
+
+async function transactions(): Promise<{ date: string; description: string; amountCents: number }[]> {
+  return ((await (await createApp(db).request("/api/transactions")).json()) as { transactions: [] }).transactions;
+}
+
+test("importing a CSV saves every row in cents, records the event, and survives a restart", async () => {
+  const res = await upload("sample.csv");
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ fileName: "sample.csv", newCount: 12, existingCount: 0 });
+  const rows = await transactions();
+  expect(rows).toHaveLength(12);
+  expect(rows.find((r) => r.description === "Bank Interest")?.amountCents).toBe(10);
+  expect(rows.find((r) => r.description === "Cashback Reward")?.amountCents).toBe(20);
+  expect(rows.filter((r) => r.date === "2026-03-01" && r.description === "Corner Coffee #12")).toHaveLength(2);
+  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ import_completed: 1 });
+
+  db.close();
+  db = openDb(join(dir, "app.db"));
+  expect(await transactions()).toEqual(rows);
+});
+
+test("importing the same file twice adds nothing and says so", async () => {
+  await upload("sample.csv");
+  const res = await upload("sample.csv");
+  expect(await res.json()).toMatchObject({ newCount: 0, existingCount: 12 });
+  expect(await transactions()).toHaveLength(12);
+  const imports = db.query("SELECT new_count, existing_count FROM imports ORDER BY id").all();
+  expect(imports).toEqual([{ new_count: 12, existing_count: 0 }, { new_count: 0, existing_count: 12 }]);
+});
+
+test("a malformed file is reported by line and saves nothing", async () => {
+  const res = await upload("malformed.csv");
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({
+    errors: [
+      { line: 4, message: 'invalid amount "12.345"' },
+      { line: 6, message: 'invalid date "2026-02-30"' },
+    ],
+  });
+  expect(await transactions()).toEqual([]);
+  expect(db.query("SELECT COUNT(*) AS n FROM imports").get()).toEqual({ n: 0 });
+  expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ import_completed: 0 });
+});
+
+test("a request without a file is rejected", async () => {
+  const res = await createApp(db).request("/api/imports", { method: "POST", body: new FormData() });
+  expect(res.status).toBe(400);
 });
