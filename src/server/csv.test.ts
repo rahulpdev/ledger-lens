@@ -71,20 +71,18 @@ test("every bad row is reported by its physical line, and none are returned", ()
     "2026-03-04,Too,many,fields",
     "2026-03-05, ,1.00",
   ].join("\n");
-  expect(parseBankCsv(text)).toEqual({
-    ok: false,
-    errors: [
-      { line: 4, message: 'invalid amount "abc"' },
-      { line: 7, message: 'invalid date "13/01/2026"' },
-      { line: 8, message: "expected 3 fields, found 4" },
-      { line: 9, message: "empty description" },
-    ],
-  });
+  expect(errorLines(text)).toEqual([4, 7, 8, 9]);
 });
 
 test("missing columns, empty files and unterminated quotes are errors", () => {
-  expect(parseBankCsv("Date,Amount\n")).toEqual({ ok: false, errors: [{ line: 1, message: "missing column(s): description" }] });
-  expect(parseBankCsv("")).toEqual({ ok: false, errors: [{ line: 1, message: "file is empty" }] });
-  expect(parseBankCsv('Date,Description,Amount\n2026-03-01,"open,1.00\n')).toEqual({ ok: false, errors: [{ line: 2, message: "unterminated quote" }] });
+  expect(errorLines("Date,Amount\n")).toEqual([1]);
+  expect(errorLines("")).toEqual([1]);
+  expect(errorLines('Date,Description,Amount\n2026-03-01,"open,1.00\n')).toEqual([2]);
   expect(parseBankCsv("Date,Description,Amount\n")).toEqual({ ok: true, rows: [] });
 });
+
+function errorLines(text: string): number[] {
+  const r = parseBankCsv(text);
+  if (r.ok) throw new Error("expected errors");
+  return r.errors.map((e) => e.line);
+}

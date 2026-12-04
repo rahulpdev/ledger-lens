@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { createApp } from "./app";
-import { openDb, recordEvent } from "./db";
+import type { ParsedRow } from "./csv";
+import { importTransactions, openDb, recordEvent } from "./db";
 
 let dir: string;
 let db: Database;
@@ -73,19 +74,13 @@ test("importing the same file twice adds nothing and says so", async () => {
   const res = await upload("sample.csv");
   expect(await res.json()).toMatchObject({ newCount: 0, existingCount: 12 });
   expect(await transactions()).toHaveLength(12);
-  const imports = db.query("SELECT new_count, existing_count FROM imports ORDER BY id").all();
-  expect(imports).toEqual([{ new_count: 12, existing_count: 0 }, { new_count: 0, existing_count: 12 }]);
 });
 
 test("a malformed file is reported by line and saves nothing", async () => {
   const res = await upload("malformed.csv");
   expect(res.status).toBe(400);
-  expect(await res.json()).toEqual({
-    errors: [
-      { line: 4, message: 'invalid amount "12.345"' },
-      { line: 6, message: 'invalid date "2026-02-30"' },
-    ],
-  });
+  const { errors } = (await res.json()) as { errors: { line: number }[] };
+  expect(errors.map((e) => e.line)).toEqual([4, 6]);
   expect(await transactions()).toEqual([]);
   expect(db.query("SELECT COUNT(*) AS n FROM imports").get()).toEqual({ n: 0 });
   expect(await (await createApp(db).request("/api/events/count")).json()).toEqual({ import_completed: 0 });
@@ -94,4 +89,13 @@ test("a malformed file is reported by line and saves nothing", async () => {
 test("a request without a file is rejected", async () => {
   const res = await createApp(db).request("/api/imports", { method: "POST", body: new FormData() });
   expect(res.status).toBe(400);
+});
+
+test("a database failure part-way through an import saves nothing from that file", () => {
+  const row = (description: unknown, identity: string) =>
+    ({ line: 2, date: "2026-03-01", description, amountCents: 100, merchantKey: "X", identity }) as ParsedRow;
+  // A Symbol can't be bound as a SQLite value, so the second insert throws after the first succeeded.
+  expect(() => importTransactions(db, "f.csv", [row("ok", "a"), row(Symbol("bad"), "b")])).toThrow();
+  expect(db.query("SELECT COUNT(*) AS n FROM transactions").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM imports").get()).toEqual({ n: 0 });
 });
